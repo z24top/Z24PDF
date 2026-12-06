@@ -27,6 +27,11 @@
 
 ## 3. 下载与安全校验
 
+> **下载安全提醒**
+>
+> 请**只从本仓库的 GitHub Releases 页面下载**，不要使用第三方网盘、论坛转存或他人转发的链接——那些版本可能被篡改过。
+> 下载后请先核对下方的 SHA256，确认一致再运行。首次运行时 Windows 若提示“不安全”，属于未签名软件的正常现象，按文末说明处理即可。
+
 - **下载地址**：[GitHub Releases](https://github.com/z24top/Z24PDF/releases/latest) 页面下方的 `Z24PDF.exe`（即 Z24PDF工作台.exe；GitHub 会自动过滤资产名中的中文字符）。
 - **SHA256**：`6e8e4ea57c19753f248616f32defc8008cad83cac8aabe03caeacfcbd5fe47eb`
 - **文件大小**：54,578,152 字节（约 52 MB）
