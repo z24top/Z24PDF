@@ -25,6 +25,22 @@
 - **打印**：需要系统已安装打印机或虚拟打印机驱动。
 - **从源码运行（可选）**：Python 3.13；依赖 `PySide6-Essentials`、`pymupdf`、`Pillow`、`pywin32`；打包工具为 `PyInstaller`。`make_icon.py` 需要 `PySide6-Essentials` 中的 QtSvg 模块，用于从 `z24.svg` 重新生成 `z24.ico`。
 
-## 3. 网站
+## 3. 下载与安全校验
+
+- **下载地址**：[GitHub Releases](https://github.com/z24top/Z24PDF/releases/latest) 页面下方的 `Z24PDF.exe`（即 Z24PDF工作台.exe；GitHub 会自动过滤资产名中的中文字符）。
+- **SHA256**：`6e8e4ea57c19753f248616f32defc8008cad83cac8aabe03caeacfcbd5fe47eb`
+- **文件大小**：54,578,152 字节（约 52 MB）
+
+下载后可在 PowerShell 中执行以下命令核对文件完整性：
+
+```powershell
+Get-FileHash "下载的Z24PDF.exe路径" -Algorithm SHA256
+```
+
+将输出的哈希值与上面一致即说明文件完整、未被篡改。
+
+> **关于 Windows 的“不安全”提示**：本程序为个人开发、未购买代码签名证书，且 PyInstaller 打包的自解压特征容易被 SmartScreen 误判，首次运行时 Windows 可能提示“未知发布者”。这不是病毒——请确认文件来自本仓库并通过上述哈希校验后，点击“更多信息”→“仍要运行”即可正常使用。
+
+## 4. 网站
 
 - 网站：<https://z24.top>
