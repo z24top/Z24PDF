@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="290 190 560 560">
+  <!-- PDF 文档：白色底 + 红色轮廓 -->
+  <path d="M380 220 L680 220 L760 300 L760 720 L380 720 Z"
+        fill="#ffffff" stroke="#ff3b30" stroke-width="30" stroke-linejoin="round"/>
+
+  <!-- 文档折角 -->
+  <path d="M680 220 L680 300 L760 300"
+        fill="none" stroke="#ff3b30" stroke-width="30" stroke-linejoin="round"/>
+
+  <!-- 字符 Z24 -->
+  <text x="416" y="434" font-family="Arial, Helvetica, sans-serif" font-weight="900"
+        font-size="142" fill="#ff3b30" letter-spacing="4">Z24</text>
+
+  <!-- PDF 文字 -->
+  <text x="416" y="582" font-family="Arial, Helvetica, sans-serif" font-weight="900"
+        font-size="158" fill="#ff3b30">PDF</text>
+</svg>

@@ -1,0 +1,12 @@
+# Z24PDF工作台 依赖清单
+# 目标环境：Python 3.13 / Windows 64 位
+# 版本按 2026-12-04 PyPI 最新稳定版锁定，均支持 Python 3.13
+
+# 运行依赖
+PySide6-Essentials==6.12.1
+pymupdf==2.2
+Pillow==13.0.0
+pywin32==312
+
+# 重新打包 exe 时需要；仅从源码运行可删除此行
+PyInstaller==6.22.3
