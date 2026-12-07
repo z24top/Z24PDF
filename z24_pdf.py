@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from i18n import tr, current_language, set_language, LANG_ZH, LANG_EN
 
-VERSION = '1.01'  # 应用版本号，显示在窗口标题中
+VERSION = '1.20'  # 应用版本号，显示在窗口标题中
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tif', '.tiff', '.webp'}
 WORD_EXTS = {'.doc', '.docx', '.docm', '.rtf'}
@@ -366,6 +366,18 @@ def draw_watermark(widget, painter):
 class WatermarkLabel(QLabel):
     """页面图像标签：无图像时绘制铺满的红色水印，有图像时显示页面。"""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.redact_boxes = []   # 已确认的涂黑框，PDF 点坐标 (x0,y0,x1,y1)
+        self.redact_drag = None  # 拖拽中的框，PDF 点坐标
+        self.pdf_zoom = 1.0      # 像素 / PDF点 比例
+
+    def _label_rect(self, box):
+        x0, y0, x1, y1 = box
+        z = self.pdf_zoom
+        return QRect(int(x0 * z), int(y0 * z),
+                     max(1, int((x1 - x0) * z)), max(1, int((y1 - y0) * z)))
+
     def paintEvent(self, event):
         pm = self.pixmap()
         if pm is None or pm.isNull():
@@ -374,6 +386,19 @@ class WatermarkLabel(QLabel):
             p.end()
         else:
             super().paintEvent(event)
+            if self.redact_boxes or self.redact_drag:
+                p = QPainter(self)
+                for box in self.redact_boxes:
+                    r = self._label_rect(box)
+                    p.fillRect(r, QColor(0, 0, 0, 190))
+                    p.setPen(QPen(QColor('#e53935'), 2))
+                    p.drawRect(r)
+                if self.redact_drag:
+                    r = self._label_rect(self.redact_drag)
+                    p.fillRect(r, QColor(0, 0, 0, 130))
+                    p.setPen(QPen(QColor('#ff5252'), 2, Qt.DashLine))
+                    p.drawRect(r)
+                p.end()
 
 
 class PageViewport(QWidget):
@@ -491,6 +516,23 @@ class MainWindow(QMainWindow):
         self._toolbar_actions = []
         self._panning = False
         self._pan_last = None
+        # 页面渲染缓存：跨页滚动时复用已渲染页，避免重复栅格化造成卡顿
+        self._pix_cache = {}
+        # 当前拼接视图的页面高度，供跨页时保持视口内容视觉连续
+        self._view_h0 = 0
+        self._view_h1 = 0
+        self._view_gap = 0
+        self._view_offsets = []  # [(页索引, 视图内起点Y, 页高)]
+        # 滚轮逐帧平滑滚动：累积滚轮增量后由定时器分帧推进
+        self._wheel_accum = 0.0
+        self._wheel_timer = QTimer(self)
+        self._wheel_timer.setInterval(8)
+        self._wheel_timer.timeout.connect(self._wheel_tick)
+        # 涂黑模式状态
+        self.redact_mode = False
+        self.redact_boxes = {}       # {页索引: [(x0,y0,x1,y1), ...]} PDF 点坐标
+        self._redact_start = None    # 框选起点（PDF 点坐标）
+        self._redact_action = None
         self.setAcceptDrops(True)  # 接受从资源管理器拖入的 PDF
         self._build_ui()
         self.installEventFilter(self)
@@ -503,29 +545,34 @@ class MainWindow(QMainWindow):
         bar.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.addToolBar(bar)
 
-        def add_action(key, slot, shortcut=None):
+        def add_action(key, slot, shortcut=None, checkable=False):
             action = QAction(tr(key), self)
             action.triggered.connect(slot)
+            action.setCheckable(checkable)
             if shortcut:
                 action.setShortcut(QKeySequence(shortcut))
             bar.addAction(action)
             self._toolbar_actions.append((action, key))
+            return action
 
-        for key, slot, shortcut in [
-            ('act_open', self.open_file, 'Ctrl+O'), ('act_merge', self.merge_files, None),
-            ('act_insert', self.insert_files, None), (None, None, None),
-            ('act_save', self.save_file, 'Ctrl+S'),
-            ('act_save_as', lambda: self.save_file(True), 'Ctrl+Shift+S'), (None, None, None),
-            ('act_rotate_left', self.rotate_left, None), ('act_rotate_right', self.rotate_right, None),
-            ('act_delete', self.delete_pages, 'Del'), (None, None, None),
-            ('act_print', self.print_pages, 'Ctrl+P'),
-            ('act_export', self.export_images, None), (None, None, None),
-            ('act_language', self.toggle_language, None),
+        for key, slot, shortcut, checkable in [
+            ('act_open', self.open_file, 'Ctrl+O', False), ('act_merge', self.merge_files, None, False),
+            ('act_insert', self.insert_files, None, False), (None, None, None, False),
+            ('act_save', self.save_file, 'Ctrl+S', False),
+            ('act_save_as', lambda: self.save_file(True), 'Ctrl+Shift+S', False), (None, None, None, False),
+            ('act_rotate_left', self.rotate_left, None, False), ('act_rotate_right', self.rotate_right, None, False),
+            ('act_delete', self.delete_pages, 'Del', False), (None, None, None, False),
+            ('act_redact', self.toggle_redact, None, True), (None, None, None, False),
+            ('act_print', self.print_pages, 'Ctrl+P', False),
+            ('act_export', self.export_images, None, False), (None, None, None, False),
+            ('act_language', self.toggle_language, None, False),
         ]:
             if key is None:
                 bar.addSeparator()
             else:
-                add_action(key, slot, shortcut)
+                action = add_action(key, slot, shortcut, checkable)
+                if key == 'act_redact':
+                    self._redact_action = action
 
         split = QSplitter(Qt.Horizontal)
         self.setCentralWidget(split)
@@ -599,6 +646,28 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.fit_page_btn)
         rv.addLayout(nav)
 
+        # 涂黑模式的专用工具行（默认隐藏）
+        self.redact_bar = QHBoxLayout()
+        self.redact_hint = QLabel(tr('redact_hint'))
+        self.redact_bar.addWidget(self.redact_hint)
+        self.redact_bar.addStretch(1)
+        self.redact_undo_btn = QPushButton(tr('redact_undo'))
+        self.redact_undo_btn.clicked.connect(self.undo_redact_box)
+        self.redact_bar.addWidget(self.redact_undo_btn)
+        self.redact_clear_btn = QPushButton(tr('redact_clear'))
+        self.redact_clear_btn.clicked.connect(self.clear_redact_boxes)
+        self.redact_bar.addWidget(self.redact_clear_btn)
+        self.redact_apply_btn = QPushButton(tr('redact_apply'))
+        self.redact_apply_btn.clicked.connect(self.apply_redact)
+        self.redact_bar.addWidget(self.redact_apply_btn)
+        self.redact_done_btn = QPushButton(tr('redact_exit'))
+        self.redact_done_btn.clicked.connect(self.toggle_redact)
+        self.redact_bar.addWidget(self.redact_done_btn)
+        for w in (self.redact_hint, self.redact_undo_btn, self.redact_clear_btn,
+                  self.redact_apply_btn, self.redact_done_btn):
+            w.setVisible(False)
+        rv.addLayout(self.redact_bar)
+
         self.scroll = QScrollArea()
         self.scroll.setViewport(PageViewport())
         self.scroll.setWidgetResizable(False)
@@ -641,6 +710,11 @@ class MainWindow(QMainWindow):
         self.next_btn.setText(tr('next_page'))
         self.fit_width_btn.setText(tr('fit_width'))
         self.fit_page_btn.setText(tr('fit_page'))
+        self.redact_hint.setText(tr('redact_hint'))
+        self.redact_undo_btn.setText(tr('redact_undo'))
+        self.redact_clear_btn.setText(tr('redact_clear'))
+        self.redact_apply_btn.setText(tr('redact_apply'))
+        self.redact_done_btn.setText(tr('redact_exit'))
         app = QApplication.instance()
         if app:
             app.setApplicationName(tr('app_name'))
@@ -659,6 +733,7 @@ class MainWindow(QMainWindow):
     def set_document(self, doc):
         old, self.doc = self.doc, doc
         old.close()
+        self._pix_cache.clear()  # 换文档后旧页缓存失效
         self.dirty = False
         self.current = 0 if doc.page_count else -1
         self.refresh_thumbs()
@@ -666,6 +741,9 @@ class MainWindow(QMainWindow):
         self.update_status()
 
     def refresh_thumbs(self):
+        # 旋转/删除/插入/重排都会改变页内容或“页号→内容”映射，按 (页号,缩放)
+        # 缓存的 pixmap 会指向旧内容。必须先失效，否则缩略图与展示区仍显示旧页。
+        self._pix_cache.clear()
         selected = sorted(self.thumb.row(i) for i in self.thumb.selectedItems())
         self.thumb.blockSignals(True)
         self.thumb.clear()
@@ -689,8 +767,18 @@ class MainWindow(QMainWindow):
         self.total_label.setText(tr('total_pages', n=self.doc.page_count))
 
     def render_page(self, index, zoom):
-        pix = self.doc.load_page(index).get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-        return qpix(pix)
+        # 缓存键含页号与缩放，命中则直接复用 QPixmap（跨页滚动的常见情形）
+        key = (index, round(zoom, 3))
+        cached = self._pix_cache.get(key)
+        if cached is not None:
+            return cached
+        pix = qpix(self.doc.load_page(index).get_pixmap(
+            matrix=fitz.Matrix(zoom, zoom), alpha=False))
+        # 限制缓存规模，避免大文档长时间浏览占用过多内存
+        if len(self._pix_cache) >= 24:
+            self._pix_cache.pop(next(iter(self._pix_cache)))
+        self._pix_cache[key] = pix
+        return pix
 
     def render_current(self):
         if not 0 <= self.current < self.doc.page_count:
@@ -699,7 +787,7 @@ class MainWindow(QMainWindow):
             vp = self.scroll.viewport()
             self.page_label.resize(vp.size())
             self._panning = False
-            vp.setCursor(Qt.ArrowCursor)
+            self._update_pan_cursor()
             return
         if self.zoom_mode == 'width':
             vp = self.scroll.viewport()
@@ -709,22 +797,52 @@ class MainWindow(QMainWindow):
             rect = self.doc.load_page(self.current).rect
             self.zoom = max(0.1, min(min((vp.width() - 40) / max(rect.width, 1),
                                          (vp.height() - 40) / max(rect.height, 1)), 6.0))
-        pix = self.render_page(self.current, self.zoom)
-        # 连续视图：当前页与下一页拼接，滚动时可在展示区同时看到两页的部分内容
-        if self.current + 1 < self.doc.page_count:
-            nxt = self.render_page(self.current + 1, self.zoom)
+        # 连续视图：从当前页起拼接若干页，直到总高度超过视口一页以上。
+        # 这样滚动条始终有行程，滚轮可平滑推进；若只拼两页且总高小于视口，
+        # 滚动条行程为 0，跨页只能整块切换内容，会产生明显跳变感。
+        # 涂黑模式必须单页显示，否则框选坐标无法正确映射到 PDF 页。
+        if not self.redact_mode:
+            vp_h = self.scroll.viewport().height()
             gap = 14
-            width = max(pix.width(), nxt.width())
-            height = pix.height() + gap + nxt.height()
-            combined = QPixmap(width, height)
+            pages = []
+            offsets = []   # [(页索引, 该页在视图中的起点Y, 页高)]
+            idx = self.current
+            y = 0
+            first_h = None
+            while idx < self.doc.page_count:
+                p = self.render_page(idx, self.zoom)
+                if first_h is None:
+                    first_h = p.height()
+                offsets.append((idx, y, p.height()))
+                pages.append(p)
+                y += p.height() + gap
+                idx += 1
+                # 视图总高须 >= 视口 + 第一页 + gap，保证滚动行程至少一页；
+                # 否则滚到底时视口顶部可能仍在第一页内，跨页定位会被 clamp 而跳变
+                if len(pages) >= 2 and y >= vp_h + first_h + gap:
+                    break
+            total_h = sum(h for _, _, h in offsets) + gap * (len(offsets) - 1)
+            width = max(p.width() for p in pages)
+            combined = QPixmap(width, total_h)
             combined.fill(Qt.transparent)
             painter = QPainter(combined)
-            painter.drawPixmap((width - pix.width()) // 2, 0, pix)
-            painter.drawPixmap((width - nxt.width()) // 2, pix.height() + gap, nxt)
-            painter.setPen(QPen(QColor('#c8ccd2'), 1))
-            painter.drawLine(0, pix.height() + gap // 2, width, pix.height() + gap // 2)
+            for j, (_, oy, ph) in enumerate(offsets):
+                painter.drawPixmap((width - pages[j].width()) // 2, oy, pages[j])
+                if j < len(offsets) - 1:
+                    painter.setPen(QPen(QColor('#c8ccd2'), 1))
+                    painter.drawLine(0, oy + ph + gap // 2, width, oy + ph + gap // 2)
             painter.end()
             pix = combined
+            self._view_offsets = offsets
+            self._view_h0 = first_h
+            self._view_h1 = offsets[1][2] if len(offsets) > 1 else 0
+            self._view_gap = gap if len(offsets) > 1 else 0
+        else:
+            pix = self.render_page(self.current, self.zoom)
+            self._view_offsets = [(self.current, 0, pix.height())]
+            self._view_h0 = pix.height()
+            self._view_h1 = 0
+            self._view_gap = 0
         self.page_label.setPixmap(pix)
         self.page_label.resize(pix.size())
         self.zoom_slider.blockSignals(True)
@@ -735,6 +853,7 @@ class MainWindow(QMainWindow):
         self.page_spin.setValue(self.current + 1)
         self.page_spin.blockSignals(False)
         self._update_pan_cursor()
+        self._sync_redact_overlay()
         self.update_status()
 
     def _can_pan(self):
@@ -746,11 +865,19 @@ class MainWindow(QMainWindow):
     def _update_pan_cursor(self):
         if self._panning:
             return
+        # 涂黑模式是框选操作，用十字准星，不再显示平移手掌
+        if self.redact_mode:
+            self.scroll.viewport().setCursor(Qt.CrossCursor)
+            return
         self.scroll.viewport().setCursor(
             Qt.OpenHandCursor if self._can_pan() else Qt.ArrowCursor)
 
     def update_status(self):
         name = Path(self.save_path).name if self.save_path else tr('unsaved_doc')
+        if self.redact_mode:
+            count = sum(len(v) for v in self.redact_boxes.values())
+            self.status.showMessage(tr('redact_status', n=count, page=self.current + 1))
+            return
         self.status.showMessage(tr('status', name=name, n=self.doc.page_count,
                                    sel=len(self.thumb.selectedItems()),
                                    tip=tr('thumb_tip'),
@@ -793,42 +920,106 @@ class MainWindow(QMainWindow):
         self.zoom_mode = mode
         self.render_current()
 
-    def _follow_page(self, page, to_top):
-        """切换连续视图的起始页，并把滚动条置于新视图的顶端/底端。"""
-        self.current = page
-        self.render_current()
-        self.thumb.blockSignals(True)
-        if 0 <= page < self.thumb.count():
-            self.thumb.setCurrentRow(page)
-        self.thumb.blockSignals(False)
-        vbar = self.scroll.verticalScrollBar()
-        vbar.setValue(vbar.minimum() if to_top else vbar.maximum())
+    def _follow_page(self, page, keep=None):
+        """切换连续视图起始页，保持视口顶部对应的文档位置连续。
+        keep = {'vbar': 跨页前滚动值, 'page': 视口顶部所在页,
+                'in_page': 视口顶部在该页内的偏移}，三者由 _scroll_by 在跨页前算出。
+        传入 None 时退化为置顶（供跳转页等调用）。
+        """
+        # 跨页瞬间先冻结视口重绘，等滚动条定位完成后再一次性刷新，避免闪一下
+        self.scroll.setUpdatesEnabled(False)
+        try:
+            self.current = page
+            self.render_current()
+            self.thumb.blockSignals(True)
+            if 0 <= page < self.thumb.count():
+                self.thumb.setCurrentRow(page)
+            self.thumb.blockSignals(False)
+            vbar = self.scroll.verticalScrollBar()
+            if keep:
+                # 新视图从 page 页开始，视口顶部页就是 page：
+                # 该页在新视图中从第 0 行起，视口顶部 = 之前在该页内的偏移
+                target = keep['in_page']
+                vbar.setValue(max(vbar.minimum(), min(int(target), vbar.maximum())))
+            else:
+                vbar.setValue(vbar.minimum())
+        finally:
+            self.scroll.setUpdatesEnabled(True)
 
     def _wheel_pages(self, event):
-        """普通滚轮连续滚动：到当前视图边界后自动接续上一页/下一页。"""
-        if self.doc.page_count <= 0:
-            return False
+        """滚轮滚动：累积增量后由定时器逐帧推进，到边界自动跨页。"""
         delta = event.angleDelta().y()
-        if delta == 0:
+        if delta == 0 or self.doc.page_count <= 0:
             return False
-        vbar = self.scroll.verticalScrollBar()
-        step = max(24, int(abs(delta) / 120 * 90))
-        if delta < 0:  # 滚轮向下：页面内容向上移动
-            space = vbar.maximum() - vbar.value()
-            if space > 0:
-                vbar.setValue(vbar.value() + min(space, step))
-                return True
-            if self.current + 1 < self.doc.page_count:
-                self._follow_page(self.current + 1, to_top=True)
-            return True
-        # 滚轮向上：页面内容向下移动
-        space = vbar.value() - vbar.minimum()
-        if space > 0:
-            vbar.setValue(vbar.value() - min(space, step))
-            return True
-        if self.current > 0:
-            self._follow_page(self.current - 1, to_top=False)
+        # 120 度映射约 60px；滚轮向下(delta<0)内容上移，故取负号使滚动条增加
+        self._wheel_accum -= delta / 120.0 * 60.0
+        # 限制累积量，避免快速连滚后惯性过长
+        self._wheel_accum = max(-600.0, min(600.0, self._wheel_accum))
+        if not self._wheel_timer.isActive():
+            self._wheel_timer.start()
         return True
+
+    def _wheel_tick(self):
+        """每帧推进一小段滚动，直到累积量耗尽。"""
+        if self.doc.page_count <= 0 or abs(self._wheel_accum) < 0.5:
+            self._wheel_accum = 0.0
+            self._wheel_timer.stop()
+            return
+        frame = max(-8.0, min(8.0, self._wheel_accum))
+        self._wheel_accum -= frame
+        self._scroll_by(frame)
+
+    def _scroll_by(self, amount):
+        """按像素滚动（amount>0 向下）；到边界后把余量带到相邻页，避免顿挫。"""
+        vbar = self.scroll.verticalScrollBar()
+        direction = 1 if amount > 0 else -1
+        remaining = abs(amount)
+        # 一帧内最多连续跨 2 页，避免单次滚轮跳页过多
+        for _ in range(3):
+            if remaining <= 0.5:
+                break
+            if direction > 0:
+                space = vbar.maximum() - vbar.value()
+            else:
+                space = vbar.value() - vbar.minimum()
+            used = min(space, remaining)
+            if used > 0:
+                vbar.setValue(int(round(vbar.value() + direction * used)))
+                remaining -= used
+            if remaining <= 0.5:
+                break
+            # 到达边界，需要切换视图继续滚动。
+            # 先算出视口顶部当前落在哪一页、在该页内的偏移，作为跨页锚点：
+            top_y = vbar.value()
+            top_page = self.current
+            in_page = 0
+            for pi, oy, ph in self._view_offsets:
+                if oy <= top_y:
+                    top_page = pi
+                    in_page = top_y - oy
+                else:
+                    break
+            if direction > 0:
+                # 向下：新视图从视口顶部所在页开始，该页在新视图中从第 0 行起。
+                # 若视口顶部还在当前视图第一页（页很高），则前进到下一页。
+                new_start = top_page if top_page > self.current else self.current + 1
+                if new_start >= self.doc.page_count:
+                    break
+                if new_start == top_page:
+                    keep = {'in_page': in_page}
+                else:
+                    keep = {'in_page': 0}
+                self._follow_page(new_start, keep=keep)
+            else:
+                # 向上：新视图从视口顶部所在页的前一页开始。
+                # 视口顶部原停在 top_page 页顶(in_page≈0)，跨页后 top_page
+                # 在新视图中是第二页，其起点 = 前一页高度 + gap。
+                if top_page <= 0:
+                    break
+                new_start = top_page - 1
+                prev_h = self.render_page(new_start, self.zoom).height()
+                self._follow_page(new_start, keep={'in_page': prev_h + self._view_gap + in_page})
+            vbar = self.scroll.verticalScrollBar()
 
     def eventFilter(self, obj, event):
         # 视口尺寸变化（含首次 show 布局完成、窗口缩放、分隔条拖动）时，
@@ -840,6 +1031,17 @@ class MainWindow(QMainWindow):
                     self.page_label.resize(vp_size)
             return False
         watched = obj in (self.scroll.viewport(), self.page_label)
+        # 涂黑模式：在页面标签上接管左键框选，禁用平移
+        if self.redact_mode and obj is self.page_label:
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._redact_press(event)
+                return True
+            if event.type() == QEvent.MouseMove and self._redact_start is not None:
+                self._redact_move(event)
+                return True
+            if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                self._redact_release(event)
+                return True
         if watched and event.type() == QEvent.Wheel and event.modifiers() & Qt.ControlModifier:
             self.zoom = max(0.1, min(self.zoom * (1.15 if event.angleDelta().y() > 0 else 1 / 1.15), 6.0))
             self.zoom_mode = 'free'
@@ -847,7 +1049,8 @@ class MainWindow(QMainWindow):
             return True
         if watched and event.type() == QEvent.Wheel:
             return self._wheel_pages(event)
-        if watched and event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton and self._can_pan():
+        if (watched and not self.redact_mode and
+                event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton and self._can_pan()):
             self._panning = True
             self._pan_last = event.globalPosition().toPoint()
             self.scroll.viewport().setCursor(Qt.ClosedHandCursor)
@@ -858,8 +1061,11 @@ class MainWindow(QMainWindow):
             self._pan_last = pos
             hbar = self.scroll.horizontalScrollBar()
             hbar.setValue(hbar.value() - dx)
-            vbar = self.scroll.verticalScrollBar()
-            vbar.setValue(vbar.value() - dy)
+            # 竖向拖拽复用滚轮的滚动路径：到边界自动跨页、位置连续，效果一致。
+            # 拖拽应“内容跟手”：鼠标下移(dy>0)时页面内容向下走、滚动条减小，
+            # 而 _scroll_by 正值表示向下滚动（滚动条增大），故取负号。
+            if dy:
+                self._scroll_by(-dy)
             return True
         if event.type() == QEvent.MouseButtonRelease and self._panning:
             self._panning = False
@@ -878,6 +1084,13 @@ class MainWindow(QMainWindow):
             self.page_label.resize(self.scroll.viewport().size())
         elif self.zoom_mode in ('width', 'page'):
             self.render_current()
+
+    def closeEvent(self, event):
+        """关闭窗口时若有未保存改动，先询问（保存 / 取消 / 不保存）。"""
+        if self.confirm_discard('unsaved_close_text'):
+            event.accept()
+        else:
+            event.ignore()
 
     def select_all(self):
         self.thumb.selectAll()
@@ -915,14 +1128,17 @@ class MainWindow(QMainWindow):
             self.refresh_thumbs()
 
     # ---------- 文件操作 ----------
-    def confirm_discard(self):
-        """有未保存改动时询问用户；返回 True 表示可继续打开新文件。"""
+    def confirm_discard(self, text_key='unsaved_text'):
+        """有未保存改动时询问用户；返回 True 表示可继续（打开新文件 / 退出）。
+
+        text_key 用于区分场景：打开新文件用 unsaved_text，关闭窗口用 unsaved_close_text。
+        """
         if not self.dirty:
             return True
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
         box.setWindowTitle(tr('unsaved_title'))
-        box.setText(tr('unsaved_text'))
+        box.setText(tr(text_key))
         save_btn = box.addButton(tr('act_save'), QMessageBox.AcceptRole)
         cancel_btn = box.addButton(tr('cancel'), QMessageBox.RejectRole)
         discard_btn = box.addButton(tr('discard'), QMessageBox.DestructiveRole)
@@ -931,10 +1147,10 @@ class MainWindow(QMainWindow):
         clicked = box.clickedButton()
         if clicked is save_btn:
             self.save_file()
-            return not self.dirty
+            return not self.dirty  # 保存被取消/失败则阻断后续操作
         if clicked is cancel_btn:
             return False
-        return True  # 不保存，丢弃改动继续打开
+        return True  # 不保存，丢弃改动继续
 
     def open_paths(self, paths):
         """打开一个或多个 PDF 路径；单个直接打开，多个按序合并。
@@ -1054,6 +1270,7 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             added = 0
+            insert_start = at  # 插入块的起始页号，用于插入后同步选中
             for path in paths:
                 doc = file_to_doc(path)
                 self.doc.insert_pdf(doc, start_at=at)
@@ -1062,6 +1279,13 @@ class MainWindow(QMainWindow):
                 doc.close()
             self.dirty = True
             self.refresh_thumbs()
+            # 同步选中到刚插入的页，这样插入后可直接旋转/删除这些页；
+            # 展示区也定位到最后插入的一页（与 reorder_pages 的处理一致）。
+            self.thumb.blockSignals(True)
+            self.thumb.clearSelection()
+            for i in range(insert_start, min(insert_start + added, self.thumb.count())):
+                self.thumb.item(i).setSelected(True)
+            self.thumb.blockSignals(False)
             self.current = min(at - 1, self.doc.page_count - 1)
             self.render_current()
             self.update_status()
@@ -1126,8 +1350,144 @@ class MainWindow(QMainWindow):
         self.dirty = True
         self.current = min(rows[0], self.doc.page_count - 1) if self.doc.page_count else -1
         self.refresh_thumbs()
+        # 删除后旧行号已失效，同步选中到当前页，避免后续旋转/删除作用到错误页
+        self.thumb.blockSignals(True)
+        self.thumb.clearSelection()
+        if 0 <= self.current < self.thumb.count():
+            self.thumb.item(self.current).setSelected(True)
+        self.thumb.blockSignals(False)
         self.render_current()
         self.update_status()
+
+    # ---------- 永久涂黑 ----------
+    def toggle_redact(self):
+        """开关涂黑模式：进入时清空框选并切回单页显示，退出时丢弃未应用的框。"""
+        if not self.doc.page_count:
+            QMessageBox.information(self, tr('warn'), tr('need_doc'))
+            if self._redact_action:
+                self._redact_action.setChecked(False)
+            return
+        self.redact_mode = not self.redact_mode
+        self._panning = False  # 切换模式时退出平移态，确保光标立即更新
+        if self._redact_action:
+            self._redact_action.setChecked(self.redact_mode)
+        for w in (self.redact_hint, self.redact_undo_btn, self.redact_clear_btn,
+                  self.redact_apply_btn, self.redact_done_btn):
+            w.setVisible(self.redact_mode)
+        self.redact_boxes.clear()
+        self._redact_start = None
+        self.page_label.redact_boxes = []
+        self.page_label.redact_drag = None
+        if self.redact_mode:
+            self.zoom_mode = 'free'
+        self.render_current()
+        self.update_status()
+
+    def _label_to_pdf(self, point):
+        """页面标签坐标 → PDF 点坐标（含边界夹取）。"""
+        rect = self.doc.load_page(self.current).rect
+        x = max(0.0, min(point.x() / self.zoom, rect.width))
+        y = max(0.0, min(point.y() / self.zoom, rect.height))
+        return x, y
+
+    def _sync_redact_overlay(self):
+        """把当前页已确认的框同步到标签并重绘。"""
+        self.page_label.pdf_zoom = self.zoom
+        self.page_label.redact_boxes = list(self.redact_boxes.get(self.current, []))
+        self.page_label.update()
+
+    def _redact_press(self, event):
+        pos = event.position().toPoint()
+        self._redact_start = self._label_to_pdf(pos)
+        self.page_label.redact_drag = (self._redact_start[0], self._redact_start[1],
+                                       self._redact_start[0], self._redact_start[1])
+        self.page_label.update()
+
+    def _redact_move(self, event):
+        if self._redact_start is None:
+            return
+        x, y = self._label_to_pdf(event.position().toPoint())
+        self.page_label.redact_drag = (self._redact_start[0], self._redact_start[1], x, y)
+        self.page_label.update()
+
+    def _redact_release(self, event):
+        if self._redact_start is None:
+            return
+        x, y = self._label_to_pdf(event.position().toPoint())
+        x0, y0 = self._redact_start
+        # 过小的误触忽略
+        if abs(x - x0) >= 2 and abs(y - y0) >= 2:
+            box = (min(x0, x), min(y0, y), max(x0, x), max(y0, y))
+            self.redact_boxes.setdefault(self.current, []).append(box)
+        self._redact_start = None
+        self.page_label.redact_drag = None
+        self._sync_redact_overlay()
+        self.update_status()
+
+    def undo_redact_box(self):
+        """撤销当前页最后一个框。"""
+        boxes = self.redact_boxes.get(self.current, [])
+        if boxes:
+            boxes.pop()
+            self._sync_redact_overlay()
+            self.update_status()
+
+    def clear_redact_boxes(self):
+        """清空所有页的框选。"""
+        self.redact_boxes.clear()
+        self._sync_redact_overlay()
+        self.update_status()
+
+    def apply_redact(self):
+        """把框选区域永久涂黑：栅格化目标页并替换，底层文字彻底移除。"""
+        if not self.redact_boxes:
+            QMessageBox.information(self, tr('warn'), tr('redact_no_box'))
+            return
+        total = sum(len(v) for v in self.redact_boxes.values())
+        reply = QMessageBox.question(
+            self, tr('redact_title'),
+            tr('redact_confirm', n=len(self.redact_boxes), m=total),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        temp_dir = None
+        stage = 'prepare'
+        try:
+            import redact as redact_mod
+            # 每次使用独立临时目录：固定文件名在 Windows 上可能被上一次的
+            # 文档句柄占用，导致覆盖时抛出 [WinError 5] 拒绝访问。
+            temp_dir = tempfile.mkdtemp(prefix='z24_redact_')
+            # 始终以内存中的当前文档为源，确保未保存的旋转/插入等改动也纳入涂黑
+            tmp_src = os.path.join(temp_dir, 'src.pdf')
+            tmp_out = os.path.join(temp_dir, 'out.pdf')
+            stage = 'save_source'
+            self.doc.save(tmp_src)
+            stage = 'redact'
+            done = redact_mod.redact_pages(tmp_src, dict(self.redact_boxes), tmp_out)
+            stage = 'load_result'
+            # 从字节流加载，避免 PyMuPDF 持有临时文件句柄阻碍清理
+            with open(tmp_out, 'rb') as fh:
+                new_doc = fitz.open(stream=fh.read(), filetype='pdf')
+            stage = 'apply_result'
+            self.set_document(new_doc)
+            self.save_path = None  # 内容已变，需另存为新文件
+            self.dirty = True
+            self.redact_mode = False
+            if self._redact_action:
+                self._redact_action.setChecked(False)
+            for w in (self.redact_hint, self.redact_undo_btn, self.redact_clear_btn,
+                      self.redact_apply_btn, self.redact_done_btn):
+                w.setVisible(False)
+            self.redact_boxes.clear()
+            self.page_label.redact_boxes = []
+            self.page_label.redact_drag = None
+            self.render_current()
+            QMessageBox.information(self, tr('done'), tr('redact_done', n=done, m=total))
+        except Exception as exc:
+            QMessageBox.critical(self, tr('redact_failed'), f'[{stage}] {exc}')
+        finally:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
     # ---------- 打印 / 导出 ----------
     def print_pages(self):
