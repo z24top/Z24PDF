@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+import ctypes
 from pathlib import Path
 
 import pymupdf as fitz
@@ -1130,16 +1131,27 @@ def open_initial_files(window, args):
 
 
 def main():
+    # 显式声明应用身份，避免 Windows 在拖入文件后按“文档窗口”分组，
+    # 导致任务栏显示系统通用图标而不是 Z24 图标。
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            'Z24PDF.Workbench.1')
+    except Exception:
+        pass
     app = QApplication(sys.argv)
     apply_font()
     app.setApplicationName(tr('app_name'))
     icon_path = resource('z24.ico')
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
+    icon = QIcon(icon_path) if os.path.exists(icon_path) else QIcon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     window = MainWindow()
-    if os.path.exists(icon_path):
-        window.setWindowIcon(QIcon(icon_path))
+    if not icon.isNull():
+        window.setWindowIcon(icon)
     window.show()
+    # 窗口真正映射后再设置一次，确保任务栏按钮拿到正确的图标
+    if not icon.isNull():
+        QTimer.singleShot(0, lambda: window.setWindowIcon(QIcon(icon_path)))
     # 事件循环启动后再加载，确保窗口布局完成
     QTimer.singleShot(0, lambda: open_initial_files(window, sys.argv[1:]))
     sys.exit(app.exec())
