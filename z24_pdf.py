@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from i18n import tr, current_language, set_language, LANG_ZH, LANG_EN
 
-VERSION = '1.0'  # 应用版本号，显示在窗口标题中
+VERSION = '1.01'  # 应用版本号，显示在窗口标题中
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tif', '.tiff', '.webp'}
 WORD_EXTS = {'.doc', '.docx', '.docm', '.rtf'}
@@ -710,6 +710,21 @@ class MainWindow(QMainWindow):
             self.zoom = max(0.1, min(min((vp.width() - 40) / max(rect.width, 1),
                                          (vp.height() - 40) / max(rect.height, 1)), 6.0))
         pix = self.render_page(self.current, self.zoom)
+        # 连续视图：当前页与下一页拼接，滚动时可在展示区同时看到两页的部分内容
+        if self.current + 1 < self.doc.page_count:
+            nxt = self.render_page(self.current + 1, self.zoom)
+            gap = 14
+            width = max(pix.width(), nxt.width())
+            height = pix.height() + gap + nxt.height()
+            combined = QPixmap(width, height)
+            combined.fill(Qt.transparent)
+            painter = QPainter(combined)
+            painter.drawPixmap((width - pix.width()) // 2, 0, pix)
+            painter.drawPixmap((width - nxt.width()) // 2, pix.height() + gap, nxt)
+            painter.setPen(QPen(QColor('#c8ccd2'), 1))
+            painter.drawLine(0, pix.height() + gap // 2, width, pix.height() + gap // 2)
+            painter.end()
+            pix = combined
         self.page_label.setPixmap(pix)
         self.page_label.resize(pix.size())
         self.zoom_slider.blockSignals(True)
@@ -778,6 +793,43 @@ class MainWindow(QMainWindow):
         self.zoom_mode = mode
         self.render_current()
 
+    def _follow_page(self, page, to_top):
+        """切换连续视图的起始页，并把滚动条置于新视图的顶端/底端。"""
+        self.current = page
+        self.render_current()
+        self.thumb.blockSignals(True)
+        if 0 <= page < self.thumb.count():
+            self.thumb.setCurrentRow(page)
+        self.thumb.blockSignals(False)
+        vbar = self.scroll.verticalScrollBar()
+        vbar.setValue(vbar.minimum() if to_top else vbar.maximum())
+
+    def _wheel_pages(self, event):
+        """普通滚轮连续滚动：到当前视图边界后自动接续上一页/下一页。"""
+        if self.doc.page_count <= 0:
+            return False
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return False
+        vbar = self.scroll.verticalScrollBar()
+        step = max(24, int(abs(delta) / 120 * 90))
+        if delta < 0:  # 滚轮向下：页面内容向上移动
+            space = vbar.maximum() - vbar.value()
+            if space > 0:
+                vbar.setValue(vbar.value() + min(space, step))
+                return True
+            if self.current + 1 < self.doc.page_count:
+                self._follow_page(self.current + 1, to_top=True)
+            return True
+        # 滚轮向上：页面内容向下移动
+        space = vbar.value() - vbar.minimum()
+        if space > 0:
+            vbar.setValue(vbar.value() - min(space, step))
+            return True
+        if self.current > 0:
+            self._follow_page(self.current - 1, to_top=False)
+        return True
+
     def eventFilter(self, obj, event):
         # 视口尺寸变化（含首次 show 布局完成、窗口缩放、分隔条拖动）时，
         # 无文档则让水印标签同步铺满整个视口。
@@ -793,6 +845,8 @@ class MainWindow(QMainWindow):
             self.zoom_mode = 'free'
             self.render_current()
             return True
+        if watched and event.type() == QEvent.Wheel:
+            return self._wheel_pages(event)
         if watched and event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton and self._can_pan():
             self._panning = True
             self._pan_last = event.globalPosition().toPoint()
