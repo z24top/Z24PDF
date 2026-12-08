@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="z24logo.svg" alt="Z24PDF工作台 Logo" width="200" />
+</p>
+
 # Z24PDF工作台
 
 当前版本：**v1.20**
@@ -41,8 +45,8 @@
 > 下载后请先核对下方的 SHA256，确认一致再运行。首次运行时 Windows 若提示“不安全”，属于未签名软件的正常现象，按文末说明处理即可。
 
 - **下载地址**：[GitHub Releases](https://github.com/z24top/Z24PDF/releases/latest) 页面下方的 `Z24PDF.exe`（即 Z24PDF工作台.exe；GitHub 会自动过滤资产名中的中文字符）。
-- **SHA256**：`98f13ef640bc58c6ffa5c0c0fa751b8f8be5fd234ff65085d11502ec00241858`
-- **文件大小**：67,950,460 字节（约 64.8 MB）
+- **SHA256**：`4d0e5f610a3872c91147d5667fc98ae0b9e154eb74cd13d6f0a663fc48e73212`
+- **文件大小**：56,808,015 字节（约 54.2 MB）
 
 下载后可在 PowerShell 中执行以下命令核对文件完整性：
 
