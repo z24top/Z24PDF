@@ -857,10 +857,17 @@ class MainWindow(QMainWindow):
         self.update_status()
 
     def _can_pan(self):
-        """页面超出可视区域时才允许平移。"""
+        """视图超出视口，或前后仍有相邻页可跨页时允许平移。
+
+        连续视图停在文档最后一页时只会渲染这一页，若该页完整落在视口内，
+        仅按尺寸判断会误判为不可平移：光标变回箭头，且拖拽无法跨回上一页。
+        """
         vp = self.scroll.viewport()
-        return (self.page_label.width() > vp.width() or
-                self.page_label.height() > vp.height())
+        oversized = (self.page_label.width() > vp.width() or
+                     self.page_label.height() > vp.height())
+        has_neighbor = (self.doc.page_count > 1 and
+                        (self.current > 0 or self.current < self.doc.page_count - 1))
+        return oversized or has_neighbor
 
     def _update_pan_cursor(self):
         if self._panning:
