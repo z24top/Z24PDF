@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """Z24PDF工作台：合并 / 查看编辑 / 打印 / 导出图片。"""
+import csv
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -12,15 +14,15 @@ from pathlib import Path
 import pymupdf as fitz
 from PIL import Image
 
-from PySide6.QtCore import Qt, QSize, QRect, QEvent, Signal, QTimer
-from PySide6.QtGui import QPixmap, QImage, QPainter, QAction, QIcon, QKeySequence, QFont, QColor, QFontMetrics, QPalette, QPen
+from PySide6.QtCore import Qt, QSize, QRect, QEvent, Signal, QTimer, QThread
+from PySide6.QtGui import QPixmap, QImage, QPainter, QAction, QIcon, QKeySequence, QFont, QColor, QFontMetrics, QPalette, QPen, QShortcut
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
     QToolBar, QListWidget, QListWidgetItem, QScrollArea, QLabel, QSplitter,
     QPushButton, QFileDialog, QMessageBox, QInputDialog, QComboBox,
     QSpinBox, QFormLayout, QDialogButtonBox, QAbstractItemView, QSlider, QSizePolicy,
-    QAbstractSpinBox, QStyledItemDelegate, QStyle
+    QAbstractSpinBox, QStyledItemDelegate, QStyle, QMenu
 )
 
 from i18n import tr, current_language, set_language, LANG_ZH, LANG_EN
@@ -133,6 +135,130 @@ def merge_docs(docs):
         out.insert_pdf(doc)
         doc.close()
     return out
+
+
+# ---------------------------------------------------------------- OCR
+# 全自动：只识别 Z24PDF.exe 同目录的 tesseract.exe；不存在则不启用识别。
+# 无任何用户设置项，固定使用中文+英文语言包。
+_OCR_LANG = 'chi_sim+eng'
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+# 只保留有效文本的置信度下限；低于该值的多为噪点误识别
+_OCR_MIN_CONF = 25
+
+
+def _ocr_exe():
+    """返回 exe 同目录的 tesseract.exe 路径；不存在返回空字符串。"""
+    if getattr(sys, 'frozen', False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = str(Path(__file__).parent)
+    local = os.path.join(base, 'tesseract.exe')
+    return local if os.path.isfile(local) else ''
+
+
+def _ocr_words(exe, image, base, lang, psm, timeout=300):
+    """运行一次 Tesseract 并返回 level 5 的词 TSV 行；失败抛异常。"""
+    tsv_path = base + '.tsv'
+    if os.path.exists(tsv_path):
+        os.remove(tsv_path)
+    cmd = [exe, image, base, '-l', lang, '--oem', '1', '--psm', str(psm),
+           '-c', 'preserve_interword_spaces=1', 'tsv']
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+                          errors='replace', timeout=timeout, creationflags=_NO_WINDOW)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or '').strip()[:300])
+    if not os.path.exists(tsv_path):
+        raise RuntimeError('Tesseract did not produce TSV output.')
+    rows = []
+    with open(tsv_path, encoding='utf-8-sig', newline='') as f:
+        for r in csv.DictReader(f, delimiter='\t'):
+            if r.get('level') != '5':
+                continue
+            text = (r.get('text') or '').strip()
+            if not text:
+                continue
+            try:
+                conf = float(r.get('conf', '0'))
+            except ValueError:
+                continue
+            if conf < _OCR_MIN_CONF:
+                continue
+            try:
+                left, top, w, h = (float(r[k]) for k in
+                                   ('left', 'top', 'width', 'height'))
+            except (ValueError, KeyError):
+                continue
+            rows.append((text, left, top, w, h, conf))
+    return rows
+
+
+def ocr_page(page, exe, lang, dpi=300):
+    """对单页做 OCR，把识别结果作为不可见文字层写回该页，返回写入词数。
+
+    自适应版面：先用默认自动分页（psm 3，密集合同页表现最佳）；若识别词数
+    很少（截图/短文本），再用整块模式（psm 6，短文本识别更准）复识别并择优。
+    """
+    scale = dpi / 72.0
+    tmpdir = tempfile.mkdtemp(prefix='z24pdf_ocr_')
+    try:
+        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+        img_path = os.path.join(tmpdir, 'page.png')
+        pix.save(img_path)
+        base = os.path.join(tmpdir, 'out')
+        words = _ocr_words(exe, img_path, base, lang, 3)
+        # 稀疏页/截图在 psm 3 下容易漏字或错字，改用整块模式（psm 6）
+        if len(words) < 40:
+            try:
+                alt = _ocr_words(exe, img_path, base + '_b', lang, 6)
+                # 整块模式明显丢字时沿用首次结果，否则采用它
+                if alt and len(alt) >= len(words) * 0.5:
+                    words = alt
+            except Exception:
+                pass  # 复识别失败时沿用首次结果
+        count = 0
+        for text, left, top, w, h, conf in words:
+            x0 = left / scale
+            y_baseline = (top + h * 0.85) / scale
+            fontsize = max(6.0, h * 0.78 / scale)
+            try:
+                page.insert_text((x0, y_baseline), text,
+                                 fontname='china-s', fontsize=fontsize,
+                                 render_mode=3)
+                count += 1
+            except Exception:
+                continue  # 个别字形不受支持时跳过，不影响整页
+        return count
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+class OcrWorker(QThread):
+    """后台对 PDF 逐页 OCR，避免阻塞界面。识别结果通过信号回传。"""
+    done = Signal(str, int, int, int)  # (latin-1 编码的 PDF bytes, 词数, 页数, 文档代次)
+    failed = Signal(str, int)
+
+    def __init__(self, doc_bytes, targets, exe, lang, generation, parent=None):
+        super().__init__(parent)
+        self.doc_bytes = doc_bytes
+        self.targets = list(targets)
+        self.exe = exe
+        self.lang = lang
+        self.generation = generation
+
+    def run(self):
+        try:
+            doc = fitz.open(stream=self.doc_bytes, filetype='pdf')
+            words = 0
+            for i in self.targets:
+                if self.isInterruptionRequested():
+                    return
+                words += ocr_page(doc.load_page(i), self.exe, self.lang)
+            data = doc.tobytes(garbage=3, deflate=True)
+            doc.close()
+            # QThread 信号跨线程传 bytes 有时编码异常，用 latin-1 字符串安全传递
+            self.done.emit(data.decode('latin-1'), words, len(self.targets), self.generation)
+        except Exception as exc:
+            self.failed.emit(str(exc), self.generation)
 
 
 def qpix(pix):
@@ -370,6 +496,7 @@ class WatermarkLabel(QLabel):
         super().__init__(parent)
         self.redact_boxes = []   # 已确认的涂黑框，PDF 点坐标 (x0,y0,x1,y1)
         self.redact_drag = None  # 拖拽中的框，PDF 点坐标
+        self.text_sel_boxes = []  # 文字选中高亮，标签坐标 QRect
         self.pdf_zoom = 1.0      # 像素 / PDF点 比例
 
     def _label_rect(self, box):
@@ -386,8 +513,10 @@ class WatermarkLabel(QLabel):
             p.end()
         else:
             super().paintEvent(event)
-            if self.redact_boxes or self.redact_drag:
+            if self.text_sel_boxes or self.redact_boxes or self.redact_drag:
                 p = QPainter(self)
+                for r in self.text_sel_boxes:
+                    p.fillRect(r, QColor(46, 140, 255, 95))  # 文字选中高亮
                 for box in self.redact_boxes:
                     r = self._label_rect(box)
                     p.fillRect(r, QColor(0, 0, 0, 190))
@@ -516,6 +645,14 @@ class MainWindow(QMainWindow):
         self._toolbar_actions = []
         self._panning = False
         self._pan_last = None
+        # 文字选择：水平拖拽进入 I 型光标并框选文字，单击回到手形平移
+        self._text_mode = False
+        self._press_global = None
+        self._press_local = None
+        self._moved = False
+        self._sel_anchor = None
+        self._sel_end = None
+        self._sel_words = []       # [(页, block, line, word_no, text), ...]
         # 页面渲染缓存：跨页滚动时复用已渲染页，避免重复栅格化造成卡顿
         self._pix_cache = {}
         # 当前拼接视图的页面高度，供跨页时保持视口内容视觉连续
@@ -533,11 +670,18 @@ class MainWindow(QMainWindow):
         self.redact_boxes = {}       # {页索引: [(x0,y0,x1,y1), ...]} PDF 点坐标
         self._redact_start = None    # 框选起点（PDF 点坐标）
         self._redact_action = None
+        # 自动 OCR 状态
+        self._ocr_generation = 0     # 文档代次，防止旧识别结果覆盖新打开的文档
+        self._ocr_worker = None
         self.setAcceptDrops(True)  # 接受从资源管理器拖入的 PDF
         self._build_ui()
         self.installEventFilter(self)
         self.scroll.viewport().installEventFilter(self)
         self.page_label.installEventFilter(self)
+        # 文字选择模式下 Ctrl+C 复制选中内容（仅窗口级，不影响输入框自身复制）
+        self._copy_shortcut = QShortcut(QKeySequence.Copy, self)
+        self._copy_shortcut.setContext(Qt.WindowShortcut)
+        self._copy_shortcut.activated.connect(self.copy_selection)
         self.set_document(fitz.open())
 
     def _build_ui(self):
@@ -564,7 +708,8 @@ class MainWindow(QMainWindow):
             ('act_delete', self.delete_pages, 'Del', False), (None, None, None, False),
             ('act_redact', self.toggle_redact, None, True), (None, None, None, False),
             ('act_print', self.print_pages, 'Ctrl+P', False),
-            ('act_export', self.export_images, None, False), (None, None, None, False),
+            ('act_export', self.export_images, None, False),
+            (None, None, None, False),
             ('act_language', self.toggle_language, None, False),
         ]:
             if key is None:
@@ -739,6 +884,53 @@ class MainWindow(QMainWindow):
         self.refresh_thumbs()
         self.render_current()
         self.update_status()
+        self._auto_ocr()
+
+    def _auto_ocr(self):
+        """打开文档后，若 exe 同目录有 tesseract.exe 则自动识别无文字层的页。"""
+        exe = _ocr_exe()
+        if not exe or not os.path.isfile(exe) or not self.doc.page_count:
+            return
+        targets = [i for i in range(self.doc.page_count)
+                   if not self.doc.load_page(i).get_text('text').strip()]
+        if not targets:
+            return
+        # 取消尚未完成的旧识别，避免旧文档结果覆盖新文档
+        if self._ocr_worker is not None and self._ocr_worker.isRunning():
+            self._ocr_worker.requestInterruption()
+            self._ocr_worker.wait(2000)
+        self._ocr_generation += 1
+        gen = self._ocr_generation
+        lang = _OCR_LANG
+        doc_bytes = self.doc.tobytes()
+        worker = OcrWorker(doc_bytes, targets, exe, lang, gen, self)
+        worker.done.connect(self._on_auto_ocr_done)
+        worker.failed.connect(self._on_auto_ocr_failed)
+        self._ocr_worker = worker
+        worker.start()
+        self.status.showMessage(tr('ocr_auto_start', n=len(targets)))
+
+    def _on_auto_ocr_done(self, text, words, page_count, gen):
+        if gen != self._ocr_generation:
+            return  # 用户已打开其它文档，丢弃过期结果
+        if not words:
+            self.status.showMessage(tr('ocr_auto_none'))
+            return
+        data = text.encode('latin-1')
+        new_doc = fitz.open(stream=data, filetype='pdf')
+        old, self.doc = self.doc, new_doc
+        old.close()
+        self._pix_cache.clear()
+        self.dirty = True
+        self.refresh_thumbs()
+        self.render_current()
+        self.update_status()
+        self.status.showMessage(tr('ocr_auto_done', n=page_count, m=words))
+
+    def _on_auto_ocr_failed(self, err, gen):
+        if gen != self._ocr_generation:
+            return
+        self.status.showMessage(tr('ocr_failed', err=err))
 
     def refresh_thumbs(self):
         # 旋转/删除/插入/重排都会改变页内容或“页号→内容”映射，按 (页号,缩放)
@@ -781,6 +973,8 @@ class MainWindow(QMainWindow):
         return pix
 
     def render_current(self):
+        # 页面内容或缩放变了，旧选区坐标失效
+        self._clear_text_selection()
         if not 0 <= self.current < self.doc.page_count:
             self.page_label.clear()
             # 无文档时让标签撑满视口，水印才能铺满整个显示区
@@ -876,8 +1070,96 @@ class MainWindow(QMainWindow):
         if self.redact_mode:
             self.scroll.viewport().setCursor(Qt.CrossCursor)
             return
+        # 文字选择模式：I 型光标，提示可拖选文字
+        if self._text_mode:
+            self.scroll.viewport().setCursor(Qt.IBeamCursor)
+            return
         self.scroll.viewport().setCursor(
             Qt.OpenHandCursor if self._can_pan() else Qt.ArrowCursor)
+
+    # ---------- 文字选择 ----------
+    def _clear_text_selection(self):
+        self._sel_words = []
+        self._sel_anchor = None
+        self._sel_end = None
+        if self.page_label.text_sel_boxes:
+            self.page_label.text_sel_boxes = []
+            self.page_label.update()
+
+    def _update_text_selection(self):
+        """按标签坐标的选区矩形高亮命中文字，并暂存待复制的词。"""
+        if self._sel_anchor is None or self._sel_end is None or not self._view_offsets:
+            return
+        a, b = self._sel_anchor, self._sel_end
+        dw, dh = abs(a.x() - b.x()), abs(a.y() - b.y())
+        # 水平拖选时 dh 可能恰为 0；给一个行高容差，才能命中这一行文字
+        top = min(a.y(), b.y())
+        if dh < 8:
+            top -= (8 - dh) // 2
+            dh = 8
+        sel = QRect(min(a.x(), b.x()), top, max(1, dw), max(1, dh))
+        boxes, words = [], []
+        label_w = self.page_label.width()
+        for pidx, oy, ph in self._view_offsets:
+            page = self.doc.load_page(pidx)
+            pw = max(1.0, page.rect.width * self.zoom)
+            xoff = (label_w - pw) / 2.0
+            clip = sel.intersected(QRect(int(xoff), int(oy), int(pw), int(ph)))
+            if clip.isEmpty():
+                continue
+            rx0 = (clip.left() - xoff) / self.zoom
+            ry0 = (clip.top() - oy) / self.zoom
+            rx1 = (clip.right() - xoff) / self.zoom
+            ry1 = (clip.bottom() - oy) / self.zoom
+            for w in page.get_text('words'):
+                wx0, wy0, wx1, wy1, text = w[:5]
+                if wx1 < rx0 or wx0 > rx1 or wy1 < ry0 or wy0 > ry1:
+                    continue
+                boxes.append(QRect(int(xoff + wx0 * self.zoom),
+                                   int(oy + wy0 * self.zoom),
+                                   max(1, int((wx1 - wx0) * self.zoom)),
+                                   max(1, int((wy1 - wy0) * self.zoom))))
+                words.append((pidx, w[5], w[6], w[7], text))
+        self.page_label.text_sel_boxes = boxes
+        self._sel_words = words
+        self.page_label.update()
+
+    def _selected_text(self):
+        """把选中文字按页/行拼接成字符串。"""
+        if not self._sel_words:
+            return ''
+        words = sorted(self._sel_words, key=lambda t: (t[0], t[1], t[2], t[3]))
+        lines, buf, cur = [], [], None
+        for pidx, block, line, wno, text in words:
+            key = (pidx, block, line)
+            if key != cur:
+                if buf:
+                    lines.append(' '.join(buf))
+                    buf = []
+                cur = key
+            buf.append(text)
+        if buf:
+            lines.append(' '.join(buf))
+        return '\n'.join(lines)
+
+    def _finish_text_selection(self):
+        """拖选完成：只提示可选文字数量，由用户自行决定何时复制。"""
+        text = self._selected_text()
+        if text:
+            self.status.showMessage(tr('text_selected', n=len(text)))
+
+    def _text_context_menu(self):
+        menu = QMenu(self)
+        menu.addAction(tr('text_copy_menu'), self.copy_selection)
+        return menu
+
+    def copy_selection(self):
+        """复制当前选中的文字（Ctrl+C / 右键菜单调用）。无选中时静默返回。"""
+        text = self._selected_text()
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        self.status.showMessage(tr('text_copied', n=len(text)))
 
     def update_status(self):
         name = Path(self.save_path).name if self.save_path else tr('unsaved_doc')
@@ -1038,6 +1320,11 @@ class MainWindow(QMainWindow):
                     self.page_label.resize(vp_size)
             return False
         watched = obj in (self.scroll.viewport(), self.page_label)
+        # 文字选择模式下右键弹出“复制选中文字”菜单
+        if (watched and event.type() == QEvent.ContextMenu and
+                self._text_mode and self._selected_text()):
+            self._text_context_menu().exec(event.globalPosition().toPoint())
+            return True
         # 涂黑模式：在页面标签上接管左键框选，禁用平移
         if self.redact_mode and obj is self.page_label:
             if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
@@ -1057,25 +1344,66 @@ class MainWindow(QMainWindow):
         if watched and event.type() == QEvent.Wheel:
             return self._wheel_pages(event)
         if (watched and not self.redact_mode and
-                event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton and self._can_pan()):
-            self._panning = True
-            self._pan_last = event.globalPosition().toPoint()
-            self.scroll.viewport().setCursor(Qt.ClosedHandCursor)
-            return True
-        if event.type() == QEvent.MouseMove and self._panning:
-            pos = event.globalPosition().toPoint()
-            dx, dy = pos.x() - self._pan_last.x(), pos.y() - self._pan_last.y()
-            self._pan_last = pos
-            hbar = self.scroll.horizontalScrollBar()
-            hbar.setValue(hbar.value() - dx)
-            # 竖向拖拽复用滚轮的滚动路径：到边界自动跨页、位置连续，效果一致。
-            # 拖拽应“内容跟手”：鼠标下移(dy>0)时页面内容向下走、滚动条减小，
-            # 而 _scroll_by 正值表示向下滚动（滚动条增大），故取负号。
-            if dy:
-                self._scroll_by(-dy)
-            return True
-        if event.type() == QEvent.MouseButtonRelease and self._panning:
+                event.type() == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton):
+            # 双击切换：文字选择 <-> 手形平移
+            self._text_mode = not self._text_mode
             self._panning = False
+            self._press_global = None
+            self._moved = False
+            self._sel_anchor = None
+            self._sel_end = None
+            if not self._text_mode:
+                self._clear_text_selection()
+            self._update_pan_cursor()
+            return True
+        if (watched and not self.redact_mode and
+                event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton):
+            # 文字模式下开始框选，手形模式下开始平移
+            self._press_global = event.globalPosition().toPoint()
+            self._press_local = self.page_label.mapFromGlobal(self._press_global)
+            self._moved = False
+            if self._text_mode:
+                self._sel_anchor = self._press_local
+                self._sel_end = None
+            elif self._can_pan():
+                self._panning = True
+                self._pan_last = self._press_global
+                self.scroll.viewport().setCursor(Qt.ClosedHandCursor)
+            return True
+        if (event.type() == QEvent.MouseMove and
+                (self._panning or self._press_global is not None)):
+            pos = event.globalPosition().toPoint()
+            if not self._moved and self._press_global is not None:
+                dx0 = pos.x() - self._press_global.x()
+                dy0 = pos.y() - self._press_global.y()
+                if abs(dx0) >= 6 or abs(dy0) >= 6:
+                    self._moved = True
+            if self._text_mode:
+                self._sel_end = self.page_label.mapFromGlobal(pos)
+                self._update_text_selection()
+                return True
+            if self._panning and self._pan_last is not None:
+                dx, dy = pos.x() - self._pan_last.x(), pos.y() - self._pan_last.y()
+                self._pan_last = pos
+                hbar = self.scroll.horizontalScrollBar()
+                hbar.setValue(hbar.value() - dx)
+                # 竖向拖拽复用滚轮的滚动路径：到边界自动跨页、位置连续，效果一致。
+                # 拖拽应“内容跟手”：鼠标下移(dy>0)时页面内容向下走、滚动条减小，
+                # 而 _scroll_by 正值表示向下滚动（滚动条增大），故取负号。
+                if dy:
+                    self._scroll_by(-dy)
+                return True
+        if (event.type() == QEvent.MouseButtonRelease and
+                (self._panning or self._press_global is not None)):
+            if self._moved and self._text_mode:
+                self._update_text_selection()
+                self._finish_text_selection()
+            self._panning = False
+            self._press_global = None
+            self._press_local = None
+            self._moved = False
+            self._sel_anchor = None
+            self._sel_end = None
             self._update_pan_cursor()
             return True
         return super().eventFilter(obj, event)
@@ -1376,6 +1704,8 @@ class MainWindow(QMainWindow):
             return
         self.redact_mode = not self.redact_mode
         self._panning = False  # 切换模式时退出平移态，确保光标立即更新
+        self._text_mode = False
+        self._clear_text_selection()
         if self._redact_action:
             self._redact_action.setChecked(self.redact_mode)
         for w in (self.redact_hint, self.redact_undo_btn, self.redact_clear_btn,

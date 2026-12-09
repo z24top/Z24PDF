@@ -113,6 +113,14 @@ TRANSLATIONS = {
         'redact_confirm': '即将永久涂黑 {n} 页上的 {m} 个区域。\n这些区域的底层内容将被彻底移除且无法恢复，确定继续吗？',
         'redact_done': '已永久涂黑 {n} 页、共 {m} 个区域。\n涂黑后的文档请另存为新文件。',
         'redact_failed': '涂黑失败',
+
+        'ocr_failed': 'OCR 失败：{err}',
+        'ocr_auto_start': '已自动开始 OCR 识别，共有 {n} 页需要识别…',
+        'ocr_auto_done': '自动 OCR 完成：识别 {n} 页、{m} 个词，文字已可复制。',
+        'ocr_auto_none': '自动 OCR：未识别到文字（检查语言包或图片清晰度）。',
+        'text_selected': '已选中 {n} 个字符，按 Ctrl+C 或右键复制。',
+        'text_copied': '已复制 {n} 个字符到剪贴板。',
+        'text_copy_menu': '复制选中文字',
     },
     LANG_EN: {
         'app_name': 'Z24PDF Studio',
@@ -217,6 +225,14 @@ TRANSLATIONS = {
         'redact_confirm': 'This will permanently redact {m} area(s) on {n} page(s).\nThe underlying content will be removed irreversibly. Continue?',
         'redact_done': 'Permanently redacted {m} area(s) on {n} page(s).\nPlease save the result as a new file.',
         'redact_failed': 'Redaction failed',
+
+        'ocr_failed': 'OCR failed: {err}',
+        'ocr_auto_start': 'Auto OCR started: {n} page(s) to recognize…',
+        'ocr_auto_done': 'Auto OCR done: {n} page(s), {m} words. Text is now copyable.',
+        'ocr_auto_none': 'Auto OCR: no text recognized (check language pack or image quality).',
+        'text_selected': 'Selected {n} characters. Press Ctrl+C or right-click to copy.',
+        'text_copied': 'Copied {n} characters to clipboard.',
+        'text_copy_menu': 'Copy Selected Text',
     },
 }
 
