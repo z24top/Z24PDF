@@ -192,6 +192,84 @@ def _ocr_words(exe, image, base, lang, psm, timeout=300):
     return rows
 
 
+def _is_cjk(ch):
+    """中文汉字或中文标点：这些字符之间不应插入空格。"""
+    if not ch:
+        return False
+    o = ord(ch)
+    return (0x3400 <= o <= 0x9FFF or 0x3000 <= o <= 0x303F or
+            0xFF00 <= o <= 0xFFEF)
+
+
+def _join_line_words(items):
+    """拼接同一视觉行的词；只有明显间距且两侧非中文时才补空格。"""
+    out = ''
+    prev = None
+    for x0, y0, x1, y1, text in items:
+        if prev is not None:
+            px1, ptext = prev
+            gap = x0 - px1
+            h = max(1.0, y1 - y0)
+            if gap > h * 0.30 and not (_is_cjk(ptext[-1]) and _is_cjk(text[0])):
+                out += ' '
+        out += text
+        prev = (x1, text)
+    return out
+
+
+def _join_selected_words(words):
+    """按页与视觉行拼接选中词，避免 OCR 分词造成断行或多余空格。
+
+    words: [(page_index, x0, y0, x1, y1, text), ...]
+    """
+    if not words:
+        return ''
+    pages = {}
+    for w in words:
+        pages.setdefault(w[0], []).append(w)
+    lines = []
+    for pidx in sorted(pages):
+        items = sorted(pages[pidx], key=lambda t: (t[2], t[1]))
+        groups, cur, cur_y = [], [], None
+        for item in items:
+            y0 = item[2]
+            h = max(1.0, item[4] - item[2])
+            if cur_y is None or abs(y0 - cur_y) <= h * 0.8:
+                cur.append(item)
+                cur_y = y0 if cur_y is None else (cur_y * (len(cur) - 1) + y0) / len(cur)
+            else:
+                groups.append(cur)
+                cur, cur_y = [item], y0
+        if cur:
+            groups.append(cur)
+        for group in groups:
+            group = sorted(group, key=lambda t: t[1])  # 行内按横坐标排序
+            lines.append(_join_line_words(
+                [(t[1], t[2], t[3], t[4], t[5]) for t in group]))
+    return '\n'.join(lines)
+
+
+def _merge_selection_boxes(rects):
+    """合并同一视觉行上相邻词的选中框，让连续文字高亮成一段。"""
+    if not rects:
+        return []
+    merged = []
+    for r in sorted(rects, key=lambda q: (q.y(), q.x())):
+        for m in merged:
+            gap = r.left() - m.right()
+            same_line = (abs((m.top() + m.bottom()) / 2 -
+                             (r.top() + r.bottom()) / 2) <= max(3, m.height() * 0.5))
+            if same_line and 0 <= gap <= max(6, max(m.height(), r.height()) * 0.8):
+                m.setLeft(min(m.left(), r.left()))
+                m.setTop(min(m.top(), r.top()))
+                m.setRight(max(m.right(), r.right()))
+                m.setBottom(max(m.bottom(), r.bottom()))
+                break
+        else:
+            merged.append(QRect(r))
+    return merged
+
+
 def ocr_page(page, exe, lang, dpi=300):
     """对单页做 OCR，把识别结果作为不可见文字层写回该页，返回写入词数。
 
@@ -1119,28 +1197,15 @@ class MainWindow(QMainWindow):
                                    int(oy + wy0 * self.zoom),
                                    max(1, int((wx1 - wx0) * self.zoom)),
                                    max(1, int((wy1 - wy0) * self.zoom))))
-                words.append((pidx, w[5], w[6], w[7], text))
-        self.page_label.text_sel_boxes = boxes
+                # 保留几何坐标：复制时按视觉行拼接，不再依赖 PDF 的 block/line 编号
+                words.append((pidx, wx0, wy0, wx1, wy1, text))
+        self.page_label.text_sel_boxes = _merge_selection_boxes(boxes)
         self._sel_words = words
         self.page_label.update()
 
     def _selected_text(self):
-        """把选中文字按页/行拼接成字符串。"""
-        if not self._sel_words:
-            return ''
-        words = sorted(self._sel_words, key=lambda t: (t[0], t[1], t[2], t[3]))
-        lines, buf, cur = [], [], None
-        for pidx, block, line, wno, text in words:
-            key = (pidx, block, line)
-            if key != cur:
-                if buf:
-                    lines.append(' '.join(buf))
-                    buf = []
-                cur = key
-            buf.append(text)
-        if buf:
-            lines.append(' '.join(buf))
-        return '\n'.join(lines)
+        """按页与视觉行拼接选中文字，中文连续词不插空格、不换行。"""
+        return _join_selected_words(self._sel_words)
 
     def _finish_text_selection(self):
         """拖选完成：只提示可选文字数量，由用户自行决定何时复制。"""
