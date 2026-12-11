@@ -7,7 +7,7 @@ a = Analysis(
     binaries=[],
     datas=[('z24.ico', '.')],
     hiddenimports=['pythoncom', 'win32com.client', 'win32com.client.dynamic', 'i18n',
-                   'redact'],
+                   'redact', 'winreg'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

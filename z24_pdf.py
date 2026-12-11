@@ -7,9 +7,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 import traceback
 import ctypes
 from pathlib import Path
+
+try:
+    import winreg
+except ImportError:  # 非 Windows 环境下静默降级，不影响其他功能
+    winreg = None
 
 import pymupdf as fitz
 from PIL import Image
@@ -22,16 +29,303 @@ from PySide6.QtWidgets import (
     QToolBar, QListWidget, QListWidgetItem, QScrollArea, QLabel, QSplitter,
     QPushButton, QFileDialog, QMessageBox, QInputDialog, QComboBox,
     QSpinBox, QFormLayout, QDialogButtonBox, QAbstractItemView, QSlider, QSizePolicy,
-    QAbstractSpinBox, QStyledItemDelegate, QStyle, QMenu
+    QAbstractSpinBox, QStyledItemDelegate, QStyle, QMenu, QCheckBox
 )
 
 from i18n import tr, current_language, set_language, LANG_ZH, LANG_EN
 
-VERSION = '1.20'  # 应用版本号，显示在窗口标题中
+VERSION = '1.21'  # 应用版本号，显示在窗口标题中
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tif', '.tiff', '.webp'}
 WORD_EXTS = {'.doc', '.docx', '.docm', '.rtf'}
 SUPPORTED = IMAGE_EXTS | WORD_EXTS | {'.pdf'}
+
+# ---------- 资源管理器右键菜单 ----------
+_MERGE_VERB = 'Z24PDFMerge'
+_MERGE_MAX_ARGS = 15  # 单进程一次调用可接收的上限
+
+# 多进程聚合兜底：万一 Explorer 仍按"每文件一进程"启动（各自只有一个 %1），
+# 各进程把路径写入共享队列，收集者等队列"安静"后一次性取走全部。
+_MERGE_POLL_MS = 300       # 队列轮询间隔
+_MERGE_QUIET_MS = 1800     # 连续这么久无新增，认定收齐
+_MERGE_MAX_WAIT_MS = 12000 # 最长等待（覆盖 onefile 多进程解压时间差）
+
+
+def _merge_shell_command(exe_path):
+    """Player 模型 + %1：Explorer 每个选中文件各起一个进程，%1 是该文件路径。
+
+    关键：Shell verb 命令里 %* 不展开（实测 argv 只有 --merge、无路径），
+    必须用 %1。多文件靠文件锁 + 共享队列聚合成一个合并窗口，非主实例在
+    初始化 Qt 之前静默退出，用户只看到一个窗口。
+    """
+    return '"{}" --merge %1'.format(exe_path)
+
+
+def _merge_reg_paths():
+    """返回需要写入 / 清理的注册表键路径（相对 HKCU）。"""
+    paths = [r'Software\Classes\*\shell\%s' % _MERGE_VERB]
+    for ext in sorted(SUPPORTED):
+        key = ext.lstrip('.')
+        paths.append(r'Software\Classes\SystemFileAssociations\%s\shell\%s'
+                     % (key, _MERGE_VERB))
+    return paths
+
+
+def context_menu_registered(exe=None):
+    """检测右键菜单是否已注册；exe 传入时同时要求命令指向该 exe。"""
+    if not sys.platform.startswith('win'):
+        return False
+    try:
+        import winreg
+        base = r'Software\Classes\*\shell\%s\command' % _MERGE_VERB
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as key:
+            cmd, _ = winreg.QueryValueEx(key, '')
+        if '--merge' not in cmd:
+            return False
+        if exe:
+            expected = '"%s"' % exe
+            return cmd.lower().startswith(expected.lower())
+        return True
+    except OSError:
+        return False
+
+
+def register_context_menu(exe=None):
+    """注册右键菜单（精准注册各格式 + 通用兜底），返回 (成功, 错误)。"""
+    if not sys.platform.startswith('win'):
+        return False, 'Windows only'
+    exe = exe or sys.executable
+    try:
+        import winreg
+        # 精准注册：仅支持格式显示；再加 * 兜底，保证混合格式选中时一定出现
+        # 注意 SystemFileAssociations 下的扩展名不带点（.pdf 要写成 pdf）
+        paths = _merge_reg_paths()
+        cmd = _merge_shell_command(exe)
+        for path in paths:
+            parent = path.rsplit('\\', 1)[0]
+            winreg.CreateKey(winreg.HKEY_CURRENT_USER, parent)
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
+                winreg.SetValueEx(key, '', 0, winreg.REG_SZ, tr('context_menu_title'))
+                winreg.SetValueEx(key, 'Icon', 0, winreg.REG_SZ, exe)
+                # Player 模型：每个选中文件各起一个进程，%1 是该文件路径。
+                # 必须用 %1（Shell verb 中 %* 不展开，实测 argv 无任何路径）。
+                # 多文件由文件锁 + 共享队列聚合成一个窗口，非主实例静默退出。
+                winreg.SetValueEx(key, 'MultiSelectModel', 0, winreg.REG_SZ, 'Player')
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path + '\\command') as key:
+                winreg.SetValueEx(key, '', 0, winreg.REG_SZ, cmd)
+        return True, ''
+    except OSError as exc:
+        return False, str(exc)
+
+
+def unregister_context_menu():
+    """注销右键菜单，返回 (成功, 错误)。"""
+    if not sys.platform.startswith('win'):
+        return True, ''
+    try:
+        import winreg
+        paths = _merge_reg_paths()
+        # 兼容旧版误写的带点键（.pdf 等），一并清理
+        paths += [r'Software\Classes\SystemFileAssociations\%s\shell\%s' % (e, _MERGE_VERB)
+                  for e in sorted(SUPPORTED)]
+        # 用 RegDeleteTree 递归删除，避免 Shell 键被系统临时占用时 DeleteKey 拒绝访问
+        try:
+            import ctypes
+            from ctypes import wintypes
+            advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+            advapi.RegDeleteTreeW.argtypes = [wintypes.HKEY, wintypes.LPCWSTR]
+            advapi.RegDeleteTreeW.restype = wintypes.LONG
+        except Exception:
+            advapi = None
+        errors = []
+        for path in paths:
+            if advapi is not None:
+                rc = advapi.RegDeleteTreeW(winreg.HKEY_CURRENT_USER, path)
+                if rc not in (0, 2):  # 0 成功；2 键不存在
+                    errors.append('RegDeleteTree %s: %d' % (path, rc))
+            else:
+                for sub in (path + '\\command', path):
+                    try:
+                        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        errors.append(str(exc))
+        return (not errors), '；'.join(errors[:2])
+    except OSError as exc:
+        return False, str(exc)
+
+
+def _merge_queue_dir():
+    """右键合并的跨进程共享队列目录（按用户隔离）。
+
+    不能用内置 hash()——字符串哈希在进程间随机化，各进程会算出不同目录，
+    导致聚合失效。这里用 md5 保证跨进程一致。
+    """
+    try:
+        import getpass
+        user = getpass.getuser()
+    except Exception:
+        user = 'user'
+    import hashlib
+    uid = hashlib.md5(user.encode('utf-8')).hexdigest()[:12]
+    return os.path.join(tempfile.gettempdir(), 'z24pdf_merge_%s' % uid)
+
+
+def _merge_queue_add(paths):
+    """把本进程收到的文件写入共享队列；每个文件一个带时间戳的条目。"""
+    try:
+        d = _merge_queue_dir()
+        os.makedirs(d, exist_ok=True)
+        stamp = '%d_%s' % (int(time.time() * 1000), uuid.uuid4().hex[:8])
+        for i, path in enumerate(paths):
+            entry = os.path.join(d, '%s_%d' % (stamp, i))
+            with open(entry, 'w', encoding='utf-8') as f:
+                f.write(path)
+        return True
+    except OSError:
+        return False
+
+
+def _merge_queue_take(window_ms=None):
+    """读取并清空队列，返回窗口期内全部文件（去重、按文件名保序、仅支持格式）。
+
+    只有"收集者"进程调用。window_ms 为要回溯的时间窗（毫秒）；None 表示取全部。
+    """
+    d = _merge_queue_dir()
+    result = []
+    if not os.path.isdir(d):
+        return result
+    cutoff = None
+    if window_ms is not None:
+        cutoff = time.time() - window_ms / 1000.0 - 3  # 容忍进程启动时间差
+    for name in sorted(os.listdir(d)):
+        if name.startswith('collector.'):
+            continue
+        full = os.path.join(d, name)
+        try:
+            if cutoff is not None and os.path.getmtime(full) < cutoff:
+                continue
+            with open(full, encoding='utf-8') as f:
+                path = f.read().strip()
+            if path and is_supported_file(path) and path not in result:
+                result.append(path)
+        except OSError:
+            continue
+        finally:
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+    return result
+
+
+def _merge_queue_count():
+    """返回当前队列中的文件条目数（不含收集者标记）。"""
+    d = _merge_queue_dir()
+    if not os.path.isdir(d):
+        return 0
+    return sum(1 for n in os.listdir(d) if not n.startswith('collector.'))
+
+
+def _merge_wait_quiet_then(done):
+    """轮询队列，等"安静期"内条目数不再增长后调用 done(paths)。
+
+    覆盖多进程解压启动时间差：直到连续 _MERGE_QUIET_MS 无新增，或超过
+    _MERGE_MAX_WAIT_MS 才收齐。done 在主线程执行，可直接弹对话框。
+    """
+    state = {'last': -1, 'quiet': 0, 'elapsed': 0}
+
+    def poll():
+        count = _merge_queue_count()
+        if count == state['last'] and count > 0:
+            state['quiet'] += _MERGE_POLL_MS
+        else:
+            state['quiet'] = 0
+        state['last'] = count
+        state['elapsed'] += _MERGE_POLL_MS
+        if state['quiet'] >= _MERGE_QUIET_MS or state['elapsed'] >= _MERGE_MAX_WAIT_MS:
+            final_paths = _merge_queue_take()
+            _dbg('QUIET done, collected %d: %r' % (len(final_paths), final_paths))
+            done(final_paths)
+        else:
+            QTimer.singleShot(_MERGE_POLL_MS, poll)
+
+    QTimer.singleShot(_MERGE_POLL_MS, poll)
+
+
+def _merge_queue_clear():
+    """清理队列目录中所有遗留条目。"""
+    d = _merge_queue_dir()
+    if not os.path.isdir(d):
+        return
+    for name in os.listdir(d):
+        try:
+            os.remove(os.path.join(d, name))
+        except OSError:
+            pass
+
+
+def _dbg(msg):
+    """右键合并诊断日志：仅当设置 Z24PDF_DEBUG=1 时写入，平时完全静默。"""
+    if os.environ.get('Z24PDF_DEBUG') != '1':
+        return
+    try:
+        import getpass
+        uid = __import__('hashlib').md5(getpass.getuser().encode()).hexdigest()[:12]
+        p = os.path.join(tempfile.gettempdir(), 'z24pdf_merge_debug_%s.log' % uid)
+        with open(p, 'a', encoding='utf-8') as f:
+            f.write('%s pid=%s %s\n' % (time.strftime('%H:%M:%S'), os.getpid(), msg))
+    except Exception:
+        pass
+
+
+_MERGE_MASTER_LOCK = None  # 持有锁的文件对象；随进程退出由 OS 自动释放
+
+
+def _merge_acquire_master():
+    """用进程级文件锁选出唯一"主实例"（收集者）。
+
+    与旧的 marker 文件相比，文件锁随进程退出自动释放，进程崩溃也不会
+    留下"陈旧标记"导致后续右键收齐失败或被误判成新收集者。
+    返回 True 表示本进程负责创建窗口并弹出合并对话框；False 表示已有
+    主实例，本进程只需把文件入队后立即退出。
+    """
+    global _MERGE_MASTER_LOCK
+    if _MERGE_MASTER_LOCK is not None:
+        return True
+    try:
+        import msvcrt  # Windows 专有；非 Windows 时每个进程各自弹窗
+    except ImportError:
+        return True
+    try:
+        d = _merge_queue_dir()
+        os.makedirs(d, exist_ok=True)
+        lock_path = os.path.join(d, 'master.lock')
+        f = open(lock_path, 'a+b')
+        try:
+            f.seek(0)
+            if not f.read(1):
+                f.write(b'0')
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            f.close()
+            return False  # 已有主实例持有锁
+        f.seek(0)
+        f.truncate()
+        f.write(str(os.getpid()).encode())
+        f.flush()
+        _MERGE_MASTER_LOCK = f
+        return True
+    except OSError:
+        return True  # 无法确定时宁可自己收集，也不丢文件
+
+
+# 兼容旧调用名
+def _merge_ipc_try_collect():
+    return _merge_acquire_master()
 
 
 def resource(name):
@@ -621,11 +915,12 @@ class PageViewport(QWidget):
 
 # ---------------------------------------------------------------- 对话框
 class MergeDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, initial_paths=None):
         super().__init__(parent)
         self.setWindowTitle(tr('merge_title'))
         self.resize(620, 420)
-        self.paths = []
+        # 右键 --merge 传入的文件预填；不支持的类型已由调用方过滤
+        self.paths = list(dict.fromkeys(initial_paths or []))
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel(tr('merge_hint')))
         self.list = QListWidget()
@@ -644,11 +939,23 @@ class MergeDialog(QDialog):
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+        if self.paths:
+            self.refresh()
 
     def refresh(self):
         self.list.clear()
         for i, path in enumerate(self.paths, 1):
             self.list.addItem(f'{i}.  {Path(path).name}    [{path}]')
+
+    def append_late_files(self, paths):
+        """右键多选时晚到进程投递的文件：动态追加进当前列表并去重。"""
+        added = False
+        for p in paths:
+            if p not in self.paths:
+                self.paths.append(p)
+                added = True
+        if added:
+            self.refresh()
 
     def add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, tr('select_merge_files'), '', file_filter())
@@ -797,6 +1104,35 @@ class MainWindow(QMainWindow):
                 if key == 'act_redact':
                     self._redact_action = action
 
+        # 右键合并菜单注册状态：仅反映并控制注册，不在启动时询问
+        registered = context_menu_registered()
+        # 已注册但 exe 路径变化、或命令/模型是旧格式（如 Document+%*，实测 %*
+        # 在 Shell verb 中不展开、argv 无路径导致右键无反应），静默升级注册项。
+        # 正确配置是 Player + %1，多文件由文件锁 + 队列聚合为一个窗口。
+        if registered:
+            expected = _merge_shell_command(sys.executable)
+            current_cmd = ''
+            current_model = ''
+            try:
+                import winreg as _wr
+                with _wr.OpenKey(_wr.HKEY_CURRENT_USER,
+                                 r'Software\Classes\*\shell\%s\command' % _MERGE_VERB) as k:
+                    current_cmd = _wr.QueryValueEx(k, '')[0]
+                with _wr.OpenKey(_wr.HKEY_CURRENT_USER,
+                                 r'Software\Classes\*\shell\%s' % _MERGE_VERB) as k:
+                    current_model = _wr.QueryValueEx(k, 'MultiSelectModel')[0]
+            except OSError:
+                pass
+            if (not context_menu_registered(sys.executable)
+                    or current_cmd != expected or current_model != 'Player'):
+                register_context_menu()
+                registered = context_menu_registered()
+        self.context_check = QCheckBox(tr('context_menu_check'), self)
+        self.context_check.setToolTip(tr('context_menu_tip'))
+        self.context_check.setChecked(registered)
+        self.context_check.toggled.connect(self.on_context_menu_toggled)
+        bar.addWidget(self.context_check)
+
         split = QSplitter(Qt.Horizontal)
         self.setCentralWidget(split)
 
@@ -926,6 +1262,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(tr('app_title', version=VERSION))
         for action, key in self._toolbar_actions:
             action.setText(tr(key))
+        self.context_check.setText(tr('context_menu_check'))
+        self.context_check.setToolTip(tr('context_menu_tip'))
         self.thumb_label.setText(tr('thumb_hint'))
         self.select_all_btn.setText(tr('select_all'))
         self.invert_btn.setText(tr('invert_selection'))
@@ -951,6 +1289,18 @@ class MainWindow(QMainWindow):
         new_lang = LANG_EN if current_language() == LANG_ZH else LANG_ZH
         set_language(new_lang)
         self.retranslate_ui()
+
+    def on_context_menu_toggled(self, checked):
+        """复选框改变时注册 / 注销右键菜单；失败则回滚勾选状态。"""
+        if checked:
+            ok, err = register_context_menu()
+        else:
+            ok, err = unregister_context_menu()
+        if not ok:
+            self.context_check.blockSignals(True)
+            self.context_check.setChecked(not checked)
+            self.context_check.blockSignals(False)
+            QMessageBox.warning(self, tr('warn'), tr('context_menu_failed', err=err))
 
     # ---------- 文档与渲染 ----------
     def set_document(self, doc):
@@ -1630,10 +1980,42 @@ class MainWindow(QMainWindow):
         dialog = MergeDialog(self)
         if dialog.exec() != QDialog.Accepted:
             return
+        self._do_merge(dialog.paths)
+
+    def merge_files_with(self, paths, collect_late=True):
+        """右键 --merge 入口：文件已在排序列表中，等待用户确认。
+
+        collect_late=True 时，在对话框打开的整个期间持续收集晚到进程投递
+        的文件并动态追加，确保 Explorer 每文件一进程时所有文件都进入同一
+        个列表，且不会弹出第二个合并窗口。
+        """
+        if not paths:
+            return
+        dialog = MergeDialog(self, paths)
+        timer = None
+        if collect_late:
+            timer = QTimer(dialog)
+
+            def poll_late():
+                late = _merge_queue_take()
+                if late:
+                    _dbg('LATE append: %r' % (late,))
+                    dialog.append_late_files(late)
+            timer.timeout.connect(poll_late)
+            timer.start(_MERGE_POLL_MS)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+        finally:
+            if timer is not None:
+                timer.stop()
+        self._do_merge(dialog.paths)
+
+    def _do_merge(self, paths):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         docs = []
         try:
-            for path in dialog.paths:
+            for path in paths:
                 docs.append(file_to_doc(path))
             result = merge_docs(docs)
             docs = []
@@ -1641,7 +2023,7 @@ class MainWindow(QMainWindow):
             self.save_path = None
             self.dirty = True
             self.update_status()
-            QMessageBox.information(self, tr('done'), tr('merged', n=len(dialog.paths), m=result.page_count))
+            QMessageBox.information(self, tr('done'), tr('merged', n=len(paths), m=result.page_count))
         except Exception as exc:
             QMessageBox.critical(self, tr('merge_failed'), f'{exc}\n\n{traceback.format_exc(limit=2)}')
         finally:
@@ -1940,9 +2322,35 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, tr('export_failed'), str(exc))
 
 
+def is_supported_file(path):
+    """仅图片 / Word / PDF 视为可合并文件。"""
+    return os.path.isfile(path) and Path(path).suffix.lower() in SUPPORTED
+
+
+def merge_args_to_paths(args):
+    """从 --merge 参数中提取有效文件：不支持的类型、空参数一律忽略。"""
+    return [p for p in (a.strip('"').strip("'") for a in args)
+            if is_supported_file(p)]
+
+
 def open_initial_files(window, args):
-    """处理「右键 → 打开方式」或拖到 exe 上传入的 PDF 路径。"""
-    paths = [arg.strip('"').strip("'") for arg in args]
+    """处理右键菜单 --merge、右键打开方式或拖到 exe 传入的路径。"""
+    args = [a for a in args if a]  # 未使用的占位符是空串
+    if args and args[0] == '--merge':
+        paths = merge_args_to_paths(args[1:])
+        if not paths:  # 全部不支持时静默返回，不弹窗
+            return
+        # %* 一次调用传入多个文件：直接弹窗，无需聚合
+        if len(paths) > 1:
+            window.merge_files_with(paths)
+            return
+        # 只有一个文件：可能是"每文件一进程"，走队列等安静期汇总全部
+        _merge_queue_add(paths)
+        if _merge_ipc_try_collect():
+            _merge_wait_quiet_then(window.merge_files_with)
+        # 非收集者：路径已入队，静默退出（由收集者统一弹窗）
+        return
+    paths = [a.strip('"').strip("'") for a in args]
     window.open_paths(paths)
 
 
@@ -1954,6 +2362,53 @@ def main():
             'Z24PDF.Workbench.1')
     except Exception:
         pass
+
+    argv = [a for a in sys.argv[1:] if a]
+    # 隐藏自检：验证冻结 exe 内涂黑依赖是否可用（正常用户不会触发）
+    if argv and argv[0] == '--selftest-redact':
+        try:
+            import redact as _rt
+            import pypdfium2, img2pdf, pikepdf  # noqa: F401
+            result = 'OK: redact deps import fine'
+        except Exception as _e:
+            result = 'FAIL: %r' % (_e,)
+        out = os.path.join(tempfile.gettempdir(), 'z24_redact_selftest.txt')
+        try:
+            with open(out, 'w', encoding='utf-8') as _f:
+                _f.write(result)
+        except Exception:
+            pass
+        sys.exit(0)
+    is_merge = bool(argv and argv[0] == '--merge')
+    merge_is_master = False
+    merge_direct = False       # %* 一次传入多个文件，直接弹窗
+    merge_paths = []
+    if is_merge:
+        _dbg('MERGE argv=%r' % (argv,))
+        merge_paths = merge_args_to_paths(argv[1:])
+        _dbg('valid paths=%d %r' % (len(merge_paths), merge_paths))
+        if merge_paths:
+            if len(merge_paths) > 1:
+                merge_direct = True  # 单进程已拿到全部，无需聚合
+                _dbg('-> DIRECT (multi-file in one process)')
+            else:
+                # 每文件一进程场景：入队，仅一个主实例等安静期后弹窗。
+                _merge_queue_add(merge_paths)
+                merge_is_master = _merge_acquire_master()
+                _dbg('-> QUEUED, master=%s, queue=%d' % (merge_is_master, _merge_queue_count()))
+        else:
+            # --merge 带了参数但没有一个是支持的文件：静默退出。
+            # 绝不打开空主窗口，否则每个无效文件都会多出一个"空实例"。
+            _dbg('-> NO VALID PATHS, silent exit')
+            sys.exit(0)
+
+    # 非主实例的右键进程：文件已入队，在初始化 Qt 之前就退出。
+    # 这样 Explorer 即使按"每文件一进程"启动多次，也只有唯一一个进程
+    # 会创建窗口 / 任务栏图标，用户只会看到一个 Z24PDF 实例。
+    if is_merge and not merge_direct and not merge_is_master:
+        _dbg('-> NON-MASTER, exit before Qt')
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     apply_font()
     app.setApplicationName(tr('app_name'))
@@ -1961,6 +2416,7 @@ def main():
     icon = QIcon(icon_path) if os.path.exists(icon_path) else QIcon()
     if not icon.isNull():
         app.setWindowIcon(icon)
+
     window = MainWindow()
     if not icon.isNull():
         window.setWindowIcon(icon)
@@ -1968,8 +2424,19 @@ def main():
     # 窗口真正映射后再设置一次，确保任务栏按钮拿到正确的图标
     if not icon.isNull():
         QTimer.singleShot(0, lambda: window.setWindowIcon(QIcon(icon_path)))
-    # 事件循环启动后再加载，确保窗口布局完成
-    QTimer.singleShot(0, lambda: open_initial_files(window, sys.argv[1:]))
+
+    if is_merge:
+        if merge_direct:
+            # %* 生效：本进程已收到全部文件，直接弹出（同时兜底收集晚到文件）
+            _dbg('SHOW merge dialog (direct): %r' % (merge_paths,))
+            window.merge_files_with(merge_paths)
+        else:
+            # 主实例：等队列安静后一次性弹出全部文件
+            _dbg('MASTER waiting quiet')
+            _merge_wait_quiet_then(window.merge_files_with)
+    else:
+        # 事件循环启动后再加载，确保窗口布局完成
+        QTimer.singleShot(0, lambda: open_initial_files(window, sys.argv[1:]))
     sys.exit(app.exec())
 
 

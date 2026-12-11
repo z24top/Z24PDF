@@ -26,6 +26,10 @@ TRANSLATIONS = {
         'act_print': '打印选中页…',
         'act_export': '导出选中页为图片…',
         'act_language': '中 / EN',
+        'context_menu_title': '合并到 Z24PDF工作台',
+        'context_menu_check': '右键合并菜单',
+        'context_menu_tip': '勾选后，可在资源管理器中多选图片/Word/PDF 右键合并',
+        'context_menu_failed': '右键菜单操作失败：{err}',
 
         'thumb_hint': '页面缩略图',
         'thumb_tip': '（拖动排序，Ctrl / Shift 多选）',
@@ -138,6 +142,10 @@ TRANSLATIONS = {
         'act_print': 'Print Selected…',
         'act_export': 'Export Selected as Images…',
         'act_language': '中 / EN',
+        'context_menu_title': 'Merge into Z24PDF Studio',
+        'context_menu_check': 'Right-click merge menu',
+        'context_menu_tip': 'When enabled, right-click multiple images/Word/PDF files in Explorer to merge',
+        'context_menu_failed': 'Right-click menu operation failed: {err}',
 
         'thumb_hint': 'Page thumbnails',
         'thumb_tip': '(drag to reorder, Ctrl / Shift for multi-select)',
