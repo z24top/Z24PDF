@@ -58,8 +58,8 @@
 > 下载后请先核对下方的 SHA256，确认一致再运行。首次运行时 Windows 若提示“不安全”，属于未签名软件的正常现象，按文末说明处理即可。
 
 - **下载地址**：[GitHub Releases](https://github.com/z24top/Z24PDF/releases/latest) 页面下方的 `Z24PDF.exe`（即 Z24PDF工作台.exe；GitHub 会自动过滤资产名中的中文字符）。
-- **SHA256**：`da80f6090ca39550ad7b38942ef9556bb689002de10ad4992cc5d0cf4112531d`
-- **文件大小**：69,028,264 字节（约 65.8 MB）
+- **SHA256**：`bbb4d3bc49f34dce329367f042c786b7afbb03172ef1e8e8bf7463c030f1febb`
+- **文件大小**：69,030,330 字节（约 65.8 MB）
 
 下载后可在 PowerShell 中执行以下命令核对文件完整性：
 
